@@ -1,0 +1,88 @@
+name: Helm release lifecycle
+on:
+  push:
+    branches: [helm]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Helm release lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          export KUBECONFIG="$RUNNER_TEMP/uek-config"
+          export DOCKER_CONFIG="$RUNNER_TEMP/uek-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          test ! -e "$KUBECONFIG"
+          name="uek-$GITHUB_RUN_ID"
+          trap 'kind delete cluster --name "$name"' EXIT
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  $RUNNER_TEMP/kind" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kind"
+          export PATH="$RUNNER_TEMP:$PATH"
+          kind create cluster --name "$name" --config kubernetes/kind-config.yaml --wait 4m
+          test "$(kubectl config current-context)" = "kind-$name"
+          kubectl get nodes
+          for svc in tasks-api title-normalizer; do
+            docker build -q -t "$svc:local" "services/$svc"
+            docker image save --platform linux/amd64 -o "$RUNNER_TEMP/$svc.tar" "$svc:local"
+            kind load image-archive --name "$name" "$RUNNER_TEMP/$svc.tar"
+          done
+          token=$(openssl rand -hex 18)
+          echo "::add-mask::$token"
+          kubectl create secret generic tasks-api-token --from-literal=API_TOKEN="$token"
+          ready() {
+            kubectl rollout status deployment/tasks-api --timeout=150s
+            kubectl rollout status deployment/title-normalizer --timeout=150s
+            kubectl get pods -o wide
+          }
+          python -m pip install --quiet pyyaml
+          chart=helm/tasks-app
+          helm version
+          helm lint "$chart" && helm lint "$chart" -f "$chart/values-small.yaml"
+          helm template tasks-app "$chart" > "$RUNNER_TEMP/default.yaml"
+          helm template tasks-app "$chart" --set tasksApi.autoscaling.enabled=true > "$RUNNER_TEMP/auto.yaml"
+          python - <<'PY'
+          import os,yaml
+          for file,auto in [('default',False),('auto',True)]:
+              objects=list(yaml.safe_load_all(open(os.environ['RUNNER_TEMP']+'/'+file+'.yaml')))
+              assert any(o['kind']=='HorizontalPodAutoscaler' for o in objects)==auto
+              d=next(o for o in objects if o['kind']=='Deployment' and o['metadata']['name']=='tasks-api')
+              assert ('replicas' in d['spec'])!=auto
+              print(file, 'objects', len(objects), 'fixed replicas', d['spec'].get('replicas'))
+          PY
+          history() { helm history tasks-app; kubectl get pods; }
+          helm install tasks-app "$chart"
+          ready
+          history
+          helm upgrade tasks-app "$chart" --set tasksApi.replicaCount=2
+          ready
+          history
+          if helm upgrade tasks-app "$chart" --set tasksApi.image.tag=v2 --wait --timeout 45s; then exit 1; fi
+          history
+          kubectl get events --field-selector type=Warning | tail -8
+          helm history tasks-app -o json | jq -e '.[-1].status == "failed"'
+          helm rollback tasks-app 2
+          ready
+          history
+          helm upgrade tasks-app "$chart" --set tasksApi.autoscaling.enabled=true
+          kubectl get hpa
+          history
+          helm upgrade tasks-app "$chart" -f "$chart/values-small.yaml"
+          ready
+          history
+          kubectl get deployments -o custom-columns=SERVICE:.metadata.name,READY:.status.readyReplicas,REQUEST:.spec.template.spec.containers[0].resources.requests.cpu
+          set +e
+          helm template tasks-app "$chart" | kubectl diff -f -
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          echo "helm template exit=${codes[0]}, kubectl diff exit=${codes[1]}"
+          test "${codes[0]}" = 0 && test "${codes[1]}" = 1 || exit 1
+          helm history tasks-app -o json | jq -e 'length == 6 and .[-1].status == "deployed"'

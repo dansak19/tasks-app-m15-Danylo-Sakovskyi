@@ -1,0 +1,10 @@
+tasksApi:
+  replicaCount: 1
+  resources:
+    requests: {cpu: 25m, memory: 48Mi}
+    limits: {cpu: 150m, memory: 160Mi}
+normalizer:
+  replicaCount: 1
+  resources:
+    requests: {cpu: 15m, memory: 24Mi}
+    limits: {cpu: 75m, memory: 96Mi}
